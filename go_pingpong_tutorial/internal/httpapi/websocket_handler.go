@@ -26,7 +26,7 @@ func (api *API) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		log.Printf("upgrade WebSocket connection: %v", err)
 		return
 	}
-	// defer 會延後執行函式呼叫，直到目前函式即將返回。
+	// 無論函式由哪個分支返回，都關閉已升級的連線。
 	defer func() {
 		if err := conn.Close(); err != nil {
 			log.Printf("close WebSocket connection: %v", err)
@@ -51,6 +51,7 @@ func (api *API) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// 僅將通過格式驗證的文字訊息計數並回傳。
 		message := string(payload)
 		result, err := api.newResponse(r.Context(), &message)
 		if err != nil {

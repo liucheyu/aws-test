@@ -2,7 +2,7 @@
 
 本文件說明 DynamoDB 的資料模型、資料型態，以及本專案如何透過 AWS SDK for Go v2 將 `/ping` 的 GET 請求與 `/ws` 收到的文字訊息依小時累計並存入 DynamoDB Local。
 
-本機 Docker 與資料表的初次設定請先參考 [開發環境教學](./tutorial.md) 第 5 節及第 8 節。程式目前連線到 `http://localhost:8000`，使用 region `ap-northeast-3`，並以僅供 DynamoDB Local 使用的測試憑證簽署請求；不要把這些設定直接用於 AWS 雲端環境。
+本機 Docker 與資料表的初次設定請先參考 [開發環境教學](./tutorial.md) 第 5 節及第 8 節。程式預設連線到 `http://localhost:8000`，使用 region `ap-northeast-3`，並以僅供 DynamoDB Local 使用的測試憑證簽署請求；切換 AWS 的環境變數和憑證設定也請參考第 8 節。
 
 ## 1. DynamoDB 的資料模型
 
@@ -48,7 +48,7 @@ map[string]types.AttributeValue{
 
 ## 3. 本專案的資料表與項目
 
-資料表名稱為 `PingCounts`：
+資料表名稱預設為 `PingCounts`，可透過 `DYNAMODB_TABLE_NAME` 設定：
 
 | 屬性 | DynamoDB 型態 | 用途 |
 | --- | --- | --- |

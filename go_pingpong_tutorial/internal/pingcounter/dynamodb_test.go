@@ -33,7 +33,7 @@ func TestIncrementUsesUTCPartitionKeyAndAddsOne(t *testing.T) {
 			},
 		},
 	}
-	counter := &DynamoDBCounter{client: db}
+	counter := &DynamoDBCounter{client: db, tableName: "CustomPingCounts"}
 	localTime := time.Date(2026, 12, 14, 17, 45, 0, 0, time.FixedZone("UTC+9", 9*60*60))
 
 	count, err := counter.Increment(context.Background(), localTime)
@@ -42,6 +42,9 @@ func TestIncrementUsesUTCPartitionKeyAndAddsOne(t *testing.T) {
 	}
 	if count != 6 {
 		t.Fatalf("count = %d, want 6", count)
+	}
+	if db.input.TableName == nil || *db.input.TableName != "CustomPingCounts" {
+		t.Fatalf("table name = %v, want CustomPingCounts", db.input.TableName)
 	}
 	hour, ok := db.input.Key["hour"].(*types.AttributeValueMemberS)
 	if !ok || hour.Value != "2026-12-14T08:00:00Z" {

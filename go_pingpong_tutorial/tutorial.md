@@ -262,7 +262,31 @@ aws dynamodb list-tables --endpoint-url http://localhost:8000 --region ap-northe
 aws dynamodb create-table --table-name PingCounts --attribute-definitions AttributeName=hour,AttributeType=S --key-schema AttributeName=hour,KeyType=HASH --billing-mode PAY_PER_REQUEST --endpoint-url http://localhost:8000 --region ap-northeast-3
 ```
 
-資料表已存在時不要再次建立。程式使用本地 endpoint `http://localhost:8000`、region `ap-northeast-3` 及僅供 DynamoDB Local 使用的 `local` 測試憑證；不要將這組憑證用於 AWS 雲端服務。
+資料表已存在時不要再次建立。未指定模式時，程式使用本地 endpoint `http://localhost:8000`、region `ap-northeast-3` 及僅供 DynamoDB Local 使用的 `local` 測試憑證；不要將這組憑證用於 AWS 雲端服務。
+
+### 切換 DynamoDB 環境
+
+以下環境變數供 Go 程式使用：
+
+| 變數 | 說明 |
+| --- | --- |
+| `ENV_MODE` | `local`（預設）或 `aws`；其他值會使程式啟動失敗。 |
+| `DYNAMODB_ENDPOINT` | 僅限 `local` 模式，自訂 HTTP(S) endpoint；未指定時為 `http://localhost:8000`。 |
+| `DYNAMODB_TABLE_NAME` | 資料表名稱，未指定時為 `PingCounts`。 |
+| `AWS_REGION` | `aws` 模式的 region；也可使用 SDK 支援的其他 region 設定。`local` 模式固定使用 `ap-northeast-3`。 |
+
+`aws` 模式使用 AWS SDK 預設憑證鏈，不使用本機測試憑證；在 EC2 使用 instance role，在 ECS Fargate 使用 task role。本機連 AWS 時可以使用已設定的 AWS profile，例如在 PowerShell：
+
+```powershell
+$env:ENV_MODE = "aws"
+$env:AWS_REGION = "ap-northeast-3"
+$env:AWS_PROFILE = "my-dev-profile"
+go run .\cmd\pingpong
+```
+
+切換前請確認 AWS 帳號、region、表名及憑證；環境變數中的 AWS 憑證可能優先於 profile。AWS 資料表必須事先建立，包含 String partition key `hour`；程式使用的角色至少需要該表的 `dynamodb:UpdateItem` 權限。`aws` 模式不接受 `DYNAMODB_ENDPOINT`，並忽略 SDK 設定的 DynamoDB 自訂 endpoint；缺少 region 或配置衝突時會報錯，不會退回本機。兩種模式的資料各自獨立。
+
+若要在同一 PowerShell 終端機切回本機，移除模式及自訂 endpoint 設定，例如 `Remove-Item Env:ENV_MODE, Env:DYNAMODB_ENDPOINT -ErrorAction SilentlyContinue`。`local` 模式使用假憑證，即使環境中另有 AWS 憑證也不會使用。
 
 ### 啟動及呼叫 API
 
@@ -303,16 +327,19 @@ curl http://localhost:8081/ping
 
 Go server 在 `ws://localhost:8081/ws` 接受 WebSocket 連線。每收到一個文字訊息，就把原文放進 JSON 回應的 `message`，並共用 REST API 的每小時計數；連線本身不會增加計數。二進位訊息不支援，超過 1 MiB 的訊息會被拒絕。
 
-先依第 8 節啟動 Go server，然後使用 Node.js 22.4 以上版本連線。在 Windows PowerShell 執行：
-
-```powershell
-node -e "const ws = new WebSocket('ws://localhost:8081/ws'); ws.addEventListener('open', () => ws.send('hello')); ws.addEventListener('message', event => { console.log(event.data); ws.close(); });"
-```
-
-macOS / Linux：
+先依第 8 節啟動 DynamoDB Local、建立 `PingCounts` 資料表並啟動 Go server，然後在另一個終端機的專案根目錄執行：
 
 ```sh
-node -e 'const ws = new WebSocket("ws://localhost:8081/ws"); ws.addEventListener("open", () => ws.send("hello")); ws.addEventListener("message", event => { console.log(event.data); ws.close(); });'
+cd client_test
+node client.js
+```
+
+使用 Node.js 22.4 以上版本，不需要安裝 npm 套件。連線成功後輸入文字並按 Enter 送出，包含空白行也會送出；程式會持續顯示伺服器回應，按 Ctrl+C 或結束輸入可關閉連線。訊息上限為 UTF-8 編碼後 1 MiB，超過時不會送出。連線失敗或伺服器斷線時會顯示訊息，不會自動重連。
+
+執行用戶端自動測試（不需要啟動伺服器）：
+
+```sh
+node --test client.test.js
 ```
 
 成功時會印出類似以下 JSON；`timestamp` 和計數會依執行時間而變動：
@@ -332,3 +359,284 @@ node -e 'const ws = new WebSocket("ws://localhost:8081/ws"); ws.addEventListener
 * **DynamoDB 連線失敗**：確認容器正在執行、endpoint 和發布的 port 正確，以及 CLI 有測試用憑證與 region。
 
 官方文件：[Go 文件](https://go.dev/doc/)、[Go modules](https://go.dev/doc/modules/)、[VS Code Go](https://code.visualstudio.com/docs/languages/go)、[Node.js](https://nodejs.org/en/docs)、[Docker](https://docs.docker.com/)、[DynamoDB Local](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.DownloadingAndRunning.html)。
+
+## 11. 部署至 AWS EC2 與 ECS Fargate
+
+這一節使用同一份程式及 AWS DynamoDB，分別練習：
+
+1. **EC2**：自己管理 Linux 虛擬機、程式與 Nginx。
+2. **ECS Fargate**：將 Go 程式和 Nginx 分別打包成容器，交由 ECS service 執行。
+
+兩種方式可擇一操作；使用前都需要先完成「共用準備」。本節以 **Windows PowerShell** 作為開發電腦終端機，EC2 上的指令則使用 **Amazon Linux 2023 的 shell**。AWS 主控台介面可能隨時間調整，欄位名稱請以主控台為準。
+
+### 11.1 部署前先了解
+
+* **目前的限制**：Go server 固定監聽 `127.0.0.1:8081`，只有同一台主機或同一個 ECS task 內能連到它。單純開啟 security group 的 8081 port 並不能讓外部連入。本節不修改 Go 程式，而是讓 Nginx 監聽 `8080` 並轉送至 `127.0.0.1:8081`；Nginx 同時支援 HTTP 及 WebSocket 升級。
+* **網路路徑**：EC2 是 `client → EC2:8080 → Nginx → Go:8081 → DynamoDB`；Fargate 是 `client → task:8080 → Nginx 容器 → Go 容器:8081 → DynamoDB`。Fargate 同一 task 的容器共用網路，可透過 `localhost` 互通。
+* **費用**：EC2、EBS、公用 IPv4、Fargate、ECR、CloudWatch Logs、DynamoDB 等可能產生費用，測試前先查看各服務的定價及帳號額度。不要假設免費方案涵蓋全部資源。
+* **安全性**：以下以公網 HTTP／`ws://` 且僅允許自己的固定公網 IP 存取，方便短時間測試；本程式沒有使用者驗證，傳輸也未加密，**不適合正式或敏感資料**。若無法限制來源 IP，請勿直接公開此測試服務。
+* 範例使用 `ap-northeast-3`、`PingCounts`、Linux **x86_64/amd64**。region、帳號及資源名稱都可以修改，但同一次部署必須一致。本節不會自動建立或清除資源。
+
+### 11.2 共用準備：AWS 帳號、DynamoDB 與 IAM
+
+#### 確認帳號和 region
+
+1. 準備有權限建立或管理 EC2、ECS、ECR、IAM、DynamoDB、VPC security group 及 CloudWatch Logs 的 AWS 帳號；建立資源的人還需有權將對應 role 傳給 EC2／ECS（`iam:PassRole`）。實際所需權限依選擇的部署方式而異。
+2. 在開發電腦安裝 AWS CLI v2，並使用組織提供的登入方式設定 profile；若使用 IAM Identity Center，先執行 `aws sso login --profile my-dev-profile`。**不要使用第 5 節 DynamoDB Local 的假憑證終端機操作 AWS**。
+3. 開啟新的 PowerShell；將 profile 換成自己的，再確認輸出的 `Account` 是預期的帳號：
+
+   ```powershell
+   $env:AWS_PROFILE = "my-dev-profile"
+   $env:AWS_REGION = "ap-northeast-3"
+   aws sts get-caller-identity
+   ```
+
+若終端機已有 `AWS_ACCESS_KEY_ID` 等憑證環境變數，可能覆蓋 profile；不要在這裡設定本機測試用的 `local` 憑證。下文 `<ACCOUNT_ID>`、`<REGION>`、`<MY_PUBLIC_IP>` 等佔位符都要替換，不包含尖括號。
+
+#### 建立雲端資料表
+
+在 DynamoDB 主控台選擇相同 region，確認是否已有 `PingCounts`；若沒有，建立：
+
+| 欄位 | 值 |
+| --- | --- |
+| Table name | `PingCounts` |
+| Partition key | `hour`，型別 `String` |
+| Sort key | 不設定 |
+| Capacity mode | On-demand（測試用，依實際用量計費） |
+
+等資料表狀態為 **Active**。不要使用 DynamoDB Local 的 `--endpoint-url`；雲端資料表和本機資料互不相通。若已有同名表，先確認其帳號、region、用途和 key 結構，不要刪除或覆寫別人的資料。
+
+#### 建立應用程式的 DynamoDB 權限
+
+在 IAM 主控台建立 customer managed policy，例如 `PingPongDynamoDBUpdate`。選擇 JSON，替換下列 region、帳號與表名後儲存：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "dynamodb:UpdateItem",
+      "Resource": "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/PingCounts"
+    }
+  ]
+}
+```
+
+此 policy 只給應用程式更新一張表的權限，不包含建立資料表權限。接著依要測試的平台建立角色：
+
+* **EC2**：IAM → Roles → Create role → AWS service → EC2，附加上述 policy，例如命名 `PingPongEC2Role`。透過主控台建立 EC2 role 時，AWS 也會建立對應的 instance profile。
+* **Fargate**：IAM → Roles → Create role → AWS service → Elastic Container Service → Elastic Container Service Task，附加上述 policy，例如命名 `PingPongTaskRole`。這是**應用程式的 task role**。
+* Fargate 另外需要 **task execution role** 供 ECS 拉取 ECR 映像及傳送 CloudWatch Logs；若沒有現成角色，使用相同的 ECS Task trusted entity 建立 `ecsTaskExecutionRole`，附加 AWS managed policy `AmazonECSTaskExecutionRolePolicy`。它與應用程式的 task role 不同。
+
+程式以 SDK 預設憑證鏈取得角色的臨時憑證；不要把自己的 access key 放入程式、映像或 task definition。角色之外仍需網路能到達 DynamoDB；SCP、建立資源和推送映像使用的是**開發者身分**，不是應用程式角色。
+
+#### 建置 Linux 執行檔
+
+在開發電腦的專案根目錄執行，Go 版本須符合 `go.mod`，並準備好 Go module 依賴：
+
+```powershell
+$env:GOOS = "linux"
+$env:GOARCH = "amd64"
+$env:CGO_ENABLED = "0"
+go build -o pingpong-linux-amd64 .\cmd\pingpong
+```
+
+確認 build 成功且檔案存在後才繼續。這是 Linux 執行檔，不能在 Windows 直接執行；EC2 AMI 和 Fargate task 也要選 x86_64。若使用 ARM64，需同時調整 `GOARCH`、映像平台和 AWS 執行環境。完成交叉編譯後可關閉此 PowerShell，或移除 `GOOS`、`GOARCH`、`CGO_ENABLED`，以免影響後續本機 Go 指令。
+
+### 11.3 EC2：Linux 主機部署
+
+#### 建立 EC2 與 security group
+
+1. 在 EC2 主控台確認 region，選擇 **Launch instance**。選 Amazon Linux 2023、x86_64 AMI 和適合預算的 instance type；建立或選擇 SSH key pair，安全保存私鑰。
+2. 選擇具有連往 Internet Gateway 路由的 public subnet，啟用自動指派 public IPv4。這個教學假設 instance 可透過網際網路連 AWS DynamoDB；若使用私有網路，需另外提供 NAT 或正確設定的 VPC endpoint。
+3. 建立專用 security group，入站規則僅開放 TCP `22` 和 `8080`，來源都設為自己的公網 IP `/32`（主控台可選 **My IP**）；保留允許外連的規則。不要開放 8081。建立前確認自己的來源 IP，網路變更時可能需要更新規則。
+4. 在 Advanced details 的 IAM instance profile 選 `PingPongEC2Role`；啟用 IMDSv2。建立後等待 instance 狀態和 status checks 正常，記下 public IPv4。停止再啟動後 IP 可能改變。
+
+以下的 `<KEY_PATH>` 是本機私鑰路徑。PowerShell 在專案根目錄執行，Windows OpenSSH 可用 `ssh`／`scp`；請依 EC2 主控台 Connect 說明確認私鑰權限：
+
+```powershell
+scp -i "<KEY_PATH>" .\pingpong-linux-amd64 ec2-user@<EC2_PUBLIC_IP>:/home/ec2-user/pingpong
+ssh -i "<KEY_PATH>" ec2-user@<EC2_PUBLIC_IP>
+```
+
+首次 SSH 時應先透過可信方式確認主機指紋。後續此小節的 shell 指令均在 **EC2** 執行。
+
+#### 設定服務與 Nginx
+
+在 EC2 安裝並啟動程式；先將 systemd 設定中的 region 替換為實際 region：
+
+```sh
+sudo install -m 755 /home/ec2-user/pingpong /usr/local/bin/pingpong
+sudo tee /etc/systemd/system/pingpong.service > /dev/null <<'EOF'
+[Unit]
+Description=PingPong Go server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ec2-user
+Environment=ENV_MODE=aws
+Environment=AWS_REGION=ap-northeast-3
+Environment=DYNAMODB_TABLE_NAME=PingCounts
+ExecStart=/usr/local/bin/pingpong
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now pingpong
+sudo systemctl status pingpong --no-pager
+```
+
+服務不需要 `AWS_PROFILE` 或 access key；SDK 使用 EC2 instance role。先在主機內測試，成功時會得到 JSON：
+
+```sh
+curl -fsS http://127.0.0.1:8081/ping
+sudo journalctl -u pingpong -n 50 --no-pager
+```
+
+若回傳 500，先檢查 log 中的 IAM、region、表名和網路錯誤，再繼續。接著安裝 Nginx：
+
+```sh
+sudo dnf install -y nginx
+```
+
+以下非必要
+建立 `/etc/nginx/conf.d/pingpong.conf`，內容如下。若該檔案已存在，請先檢查，不要覆蓋其他服務的設定；`8080` 也必須未被占用。
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 8080;
+    location / {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+在 EC2 執行，檢查設定並啟動：
+
+```sh
+sudo nginx -t
+sudo systemctl enable --now nginx
+sudo systemctl reload nginx
+curl -fsS http://127.0.0.1:8080/ping
+```
+
+從開發電腦依 11.5 測試 `EC2_PUBLIC_IP:8080`。更新程式時，重新建置並上傳執行檔，替換 `/usr/local/bin/pingpong` 後執行 `sudo systemctl restart pingpong`；重啟會中斷現有 WebSocket 連線。
+
+### 11.4 ECS Fargate：容器部署
+
+此範例建立一個 service、維持一個 task，直接透過 task 的公網 IP 測試，**不建立 ALB**。task 被替換時 IP 會改變；這是最小教學配置，非正式環境架構。
+
+#### 建立映像
+
+在開發電腦建立一個專用空目錄，例如專案根目錄下的 `deploy-example`；不要將任何私鑰、AWS 憑證或不相關檔案放進 build context。把 11.2 建好的 `pingpong-linux-amd64` 複製為該目錄中的 `pingpong`：
+
+```powershell
+New-Item -ItemType Directory -Path .\deploy-example
+Copy-Item .\pingpong-linux-amd64 .\deploy-example\pingpong
+```
+
+在 `deploy-example` 建立 `Dockerfile.app`：
+
+```dockerfile
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023
+RUN dnf install -y ca-certificates && dnf clean all
+COPY --chmod=755 pingpong /usr/local/bin/pingpong
+USER 65534:65534
+CMD ["/usr/local/bin/pingpong"]
+```
+
+在同一目錄建立 `pingpong.conf`，內容使用 11.3 的 Nginx 設定（包含 `map` 與 `server`）；再建立 `Dockerfile.proxy`：
+
+```dockerfile
+FROM nginx:stable-alpine
+COPY pingpong.conf /etc/nginx/conf.d/pingpong.conf
+```
+
+在 ECR 主控台建立兩個 **private** repository：`pingpong-app`、`pingpong-proxy`。若已存在，先確認擁有權與用途。開發電腦須能連 Docker daemon、ECR 和基底映像 registry。以下在 PowerShell 將帳號和 region 換成自己的；確認每一步成功後再執行下一步：
+
+```powershell
+$AccountId = "<ACCOUNT_ID>"
+$Region = "ap-northeast-3"
+$Registry = "$AccountId.dkr.ecr.$Region.amazonaws.com"
+aws ecr get-login-password --region $Region | docker login --username AWS --password-stdin $Registry
+docker build --platform linux/amd64 -f .\deploy-example\Dockerfile.app -t "${Registry}/pingpong-app:v1" .\deploy-example
+docker build --platform linux/amd64 -f .\deploy-example\Dockerfile.proxy -t "${Registry}/pingpong-proxy:v1" .\deploy-example
+docker push "${Registry}/pingpong-app:v1"
+docker push "${Registry}/pingpong-proxy:v1"
+```
+
+兩個 repository 都應在 ECR 主控台看到 `v1`。部署更新時使用新 tag、更新 task definition revision 並重新部署 service；正式使用時建議固定映像 digest，避免 tag 對應內容改變。
+
+#### 建立 ECS task definition
+
+1. 在 CloudWatch Logs 建立 log group `/ecs/pingpong`，設定合適的保留天數；log group 與 task 位於相同 region。
+2. 在 ECS 主控台建立 task definition，選 **Fargate**、Linux、`X86_64`、network mode `awsvpc`，task size 例如 **0.25 vCPU / 0.5 GB**。task role 選 `PingPongTaskRole`；execution role 選 `ecsTaskExecutionRole`。
+3. 加入兩個 **essential** container：
+
+   | 欄位 | `app` 容器 | `proxy` 容器 |
+   | --- | --- | --- |
+   | Image URI | `<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/pingpong-app:v1` | `<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/pingpong-proxy:v1` |
+   | Port mapping | 不需對外 mapping | TCP container port `8080` |
+   | 環境變數 | `ENV_MODE=aws`、`AWS_REGION=<REGION>`、`DYNAMODB_TABLE_NAME=PingCounts` | 無 |
+   | Log driver | `awslogs` | `awslogs` |
+   | Log group | `/ecs/pingpong` | `/ecs/pingpong` |
+   | Log region／stream prefix | 實際 region／`app` | 實際 region／`proxy` |
+
+   Fargate 的 host port 若需要填寫，使用與 container port 相同的 `8080`。app 不需要把 `8081` 發布到 task 網路，proxy 在同一 task 中即可連線。
+4. 檢查 task 與 execution role 沒有選反，儲存並建立 task definition revision。
+
+#### 建立 ECS cluster 與 service
+
+1. 在 ECS 建立 cluster，選擇 Fargate infrastructure。建立一個 service，選剛建立的 task definition、Fargate，desired tasks 設 `1`，不使用 load balancer。
+2. 選擇 VPC 中有 `0.0.0.0/0 → Internet Gateway` 路由的 public subnet，並啟用 task 的 **Public IP**。需要有網路路徑拉取 ECR 映像、寫入 CloudWatch Logs、存取 DynamoDB；私有 subnet 則另需 NAT 或適當的 VPC endpoints、路由與 DNS。
+3. 建立 task 專用 security group，入站只允許自己的公網 IP `/32` 連 TCP `8080`；不開放 `8081`，並允許必要的 outbound。確認 subnet network ACL 未阻擋流量。
+4. 建立 service，等待 deployment 穩定及 task 為 **RUNNING**。在 ECS 的 task 詳細資料中查看 Networking / ENI 的 public IPv4；若主控台未直接顯示，可點入對應 ENI 查看。task 重建後需重新查詢。
+
+從開發電腦依 11.5 測試 `TASK_PUBLIC_IP:8080`。若 task 一直停止，查看 ECS service Events、stopped task 的 stopped reason 及 CloudWatch `/ecs/pingpong`；常見原因是 execution role、映像 URI、CPU 架構、網路或 log group 錯誤。RUNNING 不代表 DynamoDB 已成功連線，仍須實際測試 `/ping`。
+
+### 11.5 從開發電腦驗證 HTTP 和 WebSocket
+
+在安全群組允許的 Windows 電腦開啟 PowerShell，將 IP 換成目前 EC2 或 Fargate task 的公網 IPv4：
+
+```powershell
+$Server = "<PUBLIC_IP>:8080"
+Invoke-RestMethod -Uri "http://$Server/ping"
+```
+
+預期回傳 `status: ok`；每次成功請求都會遞增雲端資料表中當前 UTC 小時的計數。
+
+第 9 節的 `client_test/client.js` 目前將 URL 寫死在本機，因此不能直接連線雲端。可用 Node.js 22.4 以上版本，在 PowerShell 執行以下**一次性**測試：
+
+```powershell
+@'
+const ws = new WebSocket(`ws://${process.argv[2]}/ws`);
+ws.addEventListener('open', () => ws.send('hello from AWS test'));
+ws.addEventListener('message', event => { console.log(event.data); ws.close(1000); });
+ws.addEventListener('error', () => { console.error('WebSocket connection failed'); process.exitCode = 1; });
+ws.addEventListener('close', event => { if (event.code !== 1000) process.exitCode = 1; });
+'@ | node - $Server
+```
+
+預期收到含 `message: "hello from AWS test"` 的 JSON；計數與 HTTP 共用。如果 HTTP 成功但 WebSocket 失敗，檢查 Nginx 的 `Upgrade`／`Connection` 設定和 proxy log。若是連線 timeout，確認 IP、security group、路由及服務；若 API 回傳 500，查看 Go log 中的 DynamoDB 錯誤。不要公開貼上憑證或敏感 log。
+
+### 11.6 正式化與清理
+
+* 本範例的 HTTP 和 WebSocket 均無加密、無應用程式身分驗證，且使用單一 EC2 或 task，不提供高可用。正式使用應先設計驗證與授權、TLS（`https://`／`wss://`）、監控、連線重試及部署策略。
+* Fargate 若使用 ALB，task target group 要使用 **IP** target type，並將 task 的 8080 入站來源限為 ALB security group。ALB 支援 WebSocket，但仍要評估 idle timeout 和連線中斷。注意目前 `/ping` **每次呼叫都會寫入 DynamoDB**，不適合不加評估就拿來做頻繁健康檢查；正式使用應設計不改變計數的 health endpoint。
+* 測試完成後，先確認資源屬於本次練習，再將 ECS service desired count 設為 0 並刪除 service／cluster、終止測試 EC2，檢查相關 EBS、public IP、ECR 映像、CloudWatch log group、security group 和 IAM role／policy 是否仍需要。若不再需要本次專用 DynamoDB 表，確認資料可刪除且沒有其他使用者後再刪除；刪表會永久移除資料。停止 EC2 不一定停止所有費用；檢查帳單。
+
+參考：[EC2 IAM roles](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/iam-roles-for-amazon-ec2.html)、[ECS task role](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html)、[ECS execution role](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_execution_IAM_role.html)、[Fargate 網路](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-networking.html)、[推送 ECR 映像](https://docs.aws.amazon.com/AmazonECR/latest/userguide/docker-push-ecr-image.html)、[ALB WebSocket](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-listeners.html)。
