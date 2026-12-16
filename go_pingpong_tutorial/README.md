@@ -41,3 +41,43 @@ curl http://127.0.0.1:8081/ping
 ```
 node .\client_test\client.js
 ```
+
+## role配置(EC2用)
+### 新增IAM Role
+
+SSM指令:
+amazon可用的policy:
+- AmazonSSMManagedInstanceCore
+
+存取DynamoDB特定table最小權限的自訂policy:
+把<dynamodb arn>置換為當前在用的。
+
+PingPongDynamoDBUpdate
+```
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Action": "dynamodb:UpdateItem",
+            "Resource": "<dynamodb arn>:table/PingCounts"
+        }
+    ]
+}
+```
+
+存取S3特定bucket的自訂policy:
+把<bucket>置換為當前在用的。
+PingPongS3-GetObject
+```
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Action": "s3:GetObject",
+            "Resource": "arn:aws:s3:::<bucket>/go/releases/*"
+        }
+    ]
+}
+```

@@ -440,6 +440,8 @@ $env:GOOS = "linux"
 $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
 go build -o pingpong-linux-amd64 .\cmd\pingpong
+
+Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
 ```
 
 確認 build 成功且檔案存在後才繼續。這是 Linux 執行檔，不能在 Windows 直接執行；EC2 AMI 和 Fargate task 也要選 x86_64。若使用 ARM64，需同時調整 `GOARCH`、映像平台和 AWS 執行環境。完成交叉編譯後可關閉此 PowerShell，或移除 `GOOS`、`GOARCH`、`CGO_ENABLED`，以免影響後續本機 Go 指令。
@@ -490,10 +492,22 @@ sudo systemctl enable --now pingpong
 sudo systemctl status pingpong --no-pager
 ```
 
+如需移除此服務，先停止並取消開機啟動，再刪除 systemd 設定和執行檔：
+
+```sh
+sudo systemctl disable --now pingpong
+sudo rm /etc/systemd/system/pingpong.service
+sudo systemctl daemon-reload
+sudo systemctl reset-failed pingpong
+sudo rm /usr/local/bin/pingpong
+```
+
+這只會移除 EC2 上的服務和執行檔，不會刪除 DynamoDB table 或 IAM role。
+
 服務不需要 `AWS_PROFILE` 或 access key；SDK 使用 EC2 instance role。先在主機內測試，成功時會得到 JSON：
 
 ```sh
-curl -fsS http://127.0.0.1:8081/ping
+curl -fsS http://127.0.0.1:8080/ping
 sudo journalctl -u pingpong -n 50 --no-pager
 ```
 
@@ -535,6 +549,135 @@ curl -fsS http://127.0.0.1:8080/ping
 ```
 
 從開發電腦依 11.5 測試 `EC2_PUBLIC_IP:8080`。更新程式時，重新建置並上傳執行檔，替換 `/usr/local/bin/pingpong` 後執行 `sudo systemctl restart pingpong`；重啟會中斷現有 WebSocket 連線。
+
+#### 替代部署方式：S3 + Systems Manager + systemd
+
+這個方式將 Linux 執行檔上傳到 S3，再用 AWS Systems Manager（SSM）Run Command 指示 EC2 下載並安裝，最後交給 systemd 啟動服務。SSM 不會因為 S3 有新檔案就自動部署；每次更新仍要執行 Run Command，或另外建立自動化流程。SSM 本身不需要開放 SSH 入站，但應用程式的連線仍需要自己的網路設定。
+
+**事前準備**
+
+1. 完成 11.2 的 DynamoDB 表與 EC2 role 設定。準備私有 S3 bucket，不要公開執行檔；以下使用 `s3://<BUCKET>/pingpong/releases/v1/pingpong`。每次發布請使用新的版本路徑，並限制誰能上傳或覆寫物件。
+2. 在 EC2 的 instance role 保留原有 DynamoDB 權限，並附加 AWS managed policy `AmazonSSMManagedInstanceCore`。另外附加以下 S3 讀取 policy，將 `<BUCKET>` 替換為實際名稱；這只允許讀取此應用程式的發布檔：
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "s3:GetObject",
+         "Resource": "arn:aws:s3:::<BUCKET>/pingpong/releases/*"
+       }
+     ]
+   }
+   ```
+
+   若物件使用客戶管理的 KMS 金鑰加密，還需適當的 `kms:Decrypt` 權限及金鑰政策。bucket policy、組織 SCP 等也不能拒絕所需存取。
+3. 確認 EC2 已安裝並執行 SSM Agent 和 AWS CLI，並在 Systems Manager 的 **Managed nodes** 顯示為 `Online`。EC2 必須能連到 SSM 與 S3；私有子網可透過 NAT 或適當的 VPC endpoints、路由和 DNS 連線。若節點未上線，先檢查 instance role、Agent 與網路。
+4. 操作人員需要上傳指定 S3 路徑、查看受管節點及對目標執行和查看 Run Command 的權限。限制可用的 instance、SSM document 和上傳路徑；Linux 上的 `AWS-RunShellScript` 通常以 root 執行，能下指令或替換執行檔的人相當於能控制該主機。不要使用 root 帳號或把 access key 放到 EC2。
+
+**上傳發布檔**
+
+依 11.2 在本機建立符合 EC2 架構的 Linux 執行檔。確認 build 成功後，在已登入正確 AWS 帳號的 PowerShell 執行；替換 bucket 和版本，並先確認不會覆寫既有物件：
+
+```powershell
+Get-FileHash .\pingpong-linux-amd64 -Algorithm SHA256
+aws s3 cp .\pingpong-linux-amd64 s3://<BUCKET>/pingpong/releases/v1/pingpong
+```
+
+確認上傳成功，記下 `Get-FileHash` 的 `Hash` 值，稍後從可信管道填入部署指令。此值可確認下載檔案與本機建置檔一致；也必須保護發布檔和雜湊值，避免兩者都被竄改。
+
+**首次建立 systemd 服務**
+
+若先前已移除服務，先到 Systems Manager → **Run Command** → **Run command**，選 `AWS-RunShellScript` 和目標 EC2。確認不存在需要保留的同名服務後，將以下指令貼入 Commands；先替換 region 和表名：
+
+```sh
+set -eu
+test ! -e /etc/systemd/system/pingpong.service || { echo "pingpong.service already exists; inspect it first" >&2; exit 1; }
+cat > /etc/systemd/system/pingpong.service <<'EOF'
+[Unit]
+Description=PingPong Go server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ec2-user
+Environment=ENV_MODE=aws
+Environment=AWS_REGION=ap-northeast-3
+Environment=DYNAMODB_TABLE_NAME=PingCounts
+ExecStart=/usr/local/bin/pingpong
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+```
+
+執行後在 Run Command 查看目標節點的狀態及輸出，確認成功。若服務已存在，先檢查其 `ExecStart`、環境變數和用途；不要直接覆寫。後續只更新執行檔時，不必重建服務或執行 `daemon-reload`。
+
+**部署或更新**
+
+再次使用 `AWS-RunShellScript` 對同一個 EC2 執行以下指令，將 bucket、版本及 `<SHA256>` 替換為剛上傳的值。Linux 上 Run Command 通常以 root 執行，因此此處不需要 `sudo`：
+
+```sh
+set -eu
+tmp=$(mktemp /tmp/pingpong.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+aws s3 cp s3://<BUCKET>/pingpong/releases/v1/pingpong "$tmp"
+printf '%s  %s\n' '<SHA256>' "$tmp" | sha256sum -c -
+systemctl stop pingpong.service
+install -m 755 "$tmp" /usr/local/bin/pingpong
+systemctl enable --now pingpong.service
+systemctl is-active --quiet pingpong.service
+curl -fsS --retry 5 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1:8080/ping
+```
+
+在 Run Command 查看節點的執行狀態與輸出；最後一個 `curl` 應回傳 JSON，且會增加 DynamoDB 計數。下載和雜湊驗證成功後才會停止服務；停止後若安裝或啟動失敗，服務可能保持停止，這個範例不會自動回滾。保留可信的舊版本，必要時用舊版本路徑與雜湊重新部署；重啟會中斷現有 WebSocket 連線。服務檔若曾修改，先執行 `systemctl daemon-reload`。
+
+此處的本機測試假設 AWS 模式下的程式監聽 `8080`。若執行檔的監聽位址或埠號不同，請依實際設定調整；若使用 Nginx，後端埠與 Nginx 監聽埠不能衝突。若直接對外監聽，入站來源仍應限制為自己的公網 IP，且本範例沒有 TLS 或應用程式驗證。
+
+**從本機腳本部署**
+
+先完成上述事前準備及首次建立 systemd 服務，並確認 EC2 是 Linux x86_64、服務的 `ExecStart` 是 `/usr/local/bin/pingpong`。以下腳本建置 Linux amd64 執行檔、上傳新的 S3 版本，再透過 SSM 執行與上節相同的雜湊驗證、安裝和本機測試；不會建立或修改 systemd 服務檔。腳本每次產生新的 S3 路徑，應定期檢查及清理不再需要的版本。
+
+本機需要 Go、AWS CLI v2 和可用的 AWS 登入身分；Python 腳本需 Python 3.8 以上，Linux 的 Bash 腳本另需 Bash、Python 3 與 `sha256sum`。依 11.2 確認目前的 AWS 帳號，若使用 IAM Identity Center，先執行 `aws sso login`。操作人員需能上傳指定 S3 路徑、執行 `ssm:SendCommand` 和 `ssm:GetCommandInvocation`；EC2 instance role 仍需上述 SSM、S3 和 DynamoDB 權限。腳本上傳至 `pingpong/releases/`；若現有 IAM policy 僅允許其他路徑（例如 `go/releases/`），需由管理者授權正確路徑。
+
+在專案根目錄執行，將範例值換成自己的 bucket、EC2 instance ID 和 region：
+
+跨平台 Python 腳本（Windows 使用 `python`，Linux 使用 `python3`）：
+
+```powershell
+python .\scripts\deploy.py --bucket "<BUCKET>" --instance-id "<INSTANCE_ID>" --region "ap-northeast-3"
+```
+
+```sh
+python3 scripts/deploy.py --bucket <BUCKET> --instance-id <INSTANCE_ID> --region ap-northeast-3
+```
+
+Python 腳本只使用標準函式庫，並呼叫本機 Go 和 AWS CLI；遠端仍使用同目錄的 `deploy-remote.sh` 作為 SSM 指令範本。本機建置使用獨立的環境變數，不會變更目前終端機設定。
+
+也可使用原有的平台專用腳本：
+
+Windows PowerShell：
+
+```powershell
+.\scripts\deploy.ps1 -Bucket "<BUCKET>" -InstanceId "<INSTANCE_ID>" -Region "ap-northeast-3"
+```
+
+Linux：
+
+```sh
+bash scripts/deploy.sh <BUCKET> <INSTANCE_ID> ap-northeast-3
+```
+
+Linux 指令中的 `<BUCKET>`、`<INSTANCE_ID>` 要連同尖括號一起換成實際值。腳本會顯示 S3 路徑及 SSM command ID，並等待結果及顯示命令輸出；AWS CLI waiter 約等待 100 秒，超時不代表遠端命令已停止。若失敗或超時，先使用 command ID 查詢狀態，不要立刻重試，以免重複部署：
+
+```sh
+aws ssm get-command-invocation --command-id <COMMAND_ID> --instance-id <INSTANCE_ID> --region ap-northeast-3
+```
+
+替換尖括號及內容；也可到 Systems Manager 的 Run Command 查看結果。部署會中斷現有 WebSocket 連線，失敗時不會自動回滾；`/ping` 測試會更新 DynamoDB 計數。腳本預設測試 EC2 本機 `8080`，請確認實際執行檔監聽設定一致。Windows 腳本會還原目前 PowerShell 的 Go 環境變數；Linux 腳本只對建置指令設定這些變數。
 
 ### 11.4 ECS Fargate：容器部署
 

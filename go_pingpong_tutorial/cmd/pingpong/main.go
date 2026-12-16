@@ -17,7 +17,7 @@ func main() {
 	}
 	counter := pingcounter.NewDynamoDBCounter(db, tableName)
 
-	host := "127.0.0.1"
+	host := "0.0.0.0"
 	port := "8081"
 	mode := os.Getenv("ENV_MODE")
 

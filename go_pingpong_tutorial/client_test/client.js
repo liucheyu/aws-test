@@ -1,6 +1,7 @@
 const readline = require('node:readline');
 
-const serverUrl = 'ws://127.0.0.1:8081/ws';
+//const serverUrl = 'ws://127.0.0.1:8081/ws';
+const serverUrl = 'ws://56.155.137.7:8080/ws';
 const maxMessageBytes = 1 << 20;
 
 console.log('歡迎使用 WebSocket 回音測試 client！');
